@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+myvenv/
+.ipynb_checkpoints/
+/tmp/
+*.temp.html
+.env
+data/snapshots/*.tmp
+celerybeat-schedule*

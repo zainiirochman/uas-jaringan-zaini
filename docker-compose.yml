@@ -1,0 +1,240 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: uas_rabbitmq
+    hostname: uas-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "${RABBITMQ_AMQP_PORT:-5673}:5672"
+      - "${RABBITMQ_UI_PORT:-15673}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_ERLANG_COOKIE: "UAS_KBJ_SECRET_COOKIE_2026"
+    healthcheck:
+      test: ["CMD-SHELL", "su -s /bin/sh rabbitmq -c 'PATH=/opt/rabbitmq/sbin:/opt/erlang/bin:/usr/bin:/bin rabbitmq-diagnostics -q ping'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - etl_net
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: uas_postgres
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    environment:
+      POSTGRES_DB: disaster_dw
+      POSTGRES_USER: etl_user
+      POSTGRES_PASSWORD: etl_password
+    volumes:
+      - ./sql/init_schema.sql:/docker-entrypoint-initdb.d/01_init_schema.sql:ro
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U etl_user -d disaster_dw"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - etl_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: uas_redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_HOST_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - etl_net
+
+  # Worker Extract (Reader/Parser Multiformat)
+  worker-extract:
+    build: .
+    container_name: uas_worker_extract
+    restart: unless-stopped
+    command: >
+      celery -A src.celery_app worker
+      -Q q_extract
+      --concurrency=4
+      --loglevel=INFO
+      -n worker_extract@%h
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+      - ./notebooks:/app/notebooks
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Transform Pool (Geo/Seismic & Time-Series Weather)
+  worker-transform-geo:
+    build: .
+    container_name: uas_worker_transform_geo
+    restart: unless-stopped
+    command: >
+      celery -A src.celery_app worker
+      -Q q_transform_spatial,q_transform_timeseries
+      --concurrency=${TRANSFORM_CONCURRENCY:-4}
+      --loglevel=INFO
+      -n worker_transform_geo@%h
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Transform Pool (NLP & Multi-Hazard Alert)
+  worker-transform-nlp:
+    build: .
+    container_name: uas_worker_transform_nlp
+    restart: unless-stopped
+    command: >
+      celery -A src.celery_app worker
+      -Q q_transform_nlp_alert
+      --concurrency=${TRANSFORM_CONCURRENCY:-4}
+      --loglevel=INFO
+      -n worker_transform_nlp@%h
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Worker Feeder (Load Batch UPSERT PostgreSQL via Direct Exchange)
+  worker-load:
+    build: .
+    container_name: uas_worker_load
+    restart: unless-stopped
+    command: >
+      celery -A src.celery_app worker
+      -Q q_load_rdbms
+      --concurrency=4
+      --loglevel=INFO
+      -n worker_load@%h
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Worker Khusus Benchmark B1 (Single Worker, Single Queue, Concurrency=1)
+  worker-benchmark-single:
+    build: .
+    container_name: uas_worker_benchmark_single
+    restart: unless-stopped
+    command: >
+      celery -A src.celery_app worker
+      -Q q_benchmark_single
+      --concurrency=1
+      --loglevel=INFO
+      -n worker_b1_single@%h
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Dedicated AMQP Audit Archiver (Consumes q_raw_audit_archive bound to raw.#)
+  worker-audit:
+    build: .
+    container_name: uas_worker_audit
+    restart: unless-stopped
+    command: python -m src.audit_consumer
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Periodic Scheduler (Celery Beat - 24-Month Periodic Replay)
+  celery-beat:
+    build: .
+    container_name: uas_celery_beat
+    command: >
+      celery -A src.celery_app beat
+      --loglevel=INFO
+      --schedule=/tmp/celerybeat-schedule
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+  # Dashboard Monitoring Flower
+  flower:
+    build: .
+    container_name: uas_flower
+    restart: unless-stopped
+    command: >
+      celery -A src.celery_app flower
+      --port=5555
+      --broker_api=http://guest:guest@rabbitmq:15672/api/
+    ports:
+      - "${FLOWER_PORT:-5555}:5555"
+    env_file: .env
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - etl_net
+
+volumes:
+  pg_data:
+
+networks:
+  etl_net:
+    driver: bridge
